@@ -30,8 +30,10 @@ tr.hit td:first-child{border-left-color:var(--bad)}
 .mkt{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:16px}
 .tile{min-width:170px;padding:10px 16px;background:var(--panel);border:1px solid var(--line);border-radius:10px}
 .tile .val{margin-right:8px;font-size:22px;font-weight:650;font-variant-numeric:tabular-nums}
-input[type=text]{font:inherit;color:var(--tx);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:6px 10px}
+input[type=text],input[type=date]{color-scheme:dark;font:inherit;color:var(--tx);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:6px 10px}
 .det.warn{color:var(--warn)}
+.tk{color:inherit;text-decoration:none}
+.tk:hover{text-decoration:underline}
 header a{color:var(--mut);text-decoration:none}
 header a:hover{color:var(--tx)}
 </style>
@@ -40,6 +42,7 @@ header a:hover{color:var(--tx)}
 <header>
   <h1>Market breach dashboard</h1>
   <span id="upd" class="mut"></span>
+  <label>As of <input type="date" id="asof"></label><button id="live">Live</button>
   <label><input type="checkbox" id="only"> Show breaches only</label>
   <button id="ref">Refresh data</button>
   <input type="text" id="newsym" placeholder="Add ticker" size="10"><button id="add">Add</button>
@@ -54,10 +57,22 @@ const $ = id => document.getElementById(id);
 const val = (r, k) => k === "symbol" ? r.symbol : k === "price" ? r.price : k === "chg" ? r.chg
   : rank[(r.signals[k] || {}).level || "na"];
 
+const TV_IDX = {"^VIX": "CBOE:VIX", "^GSPC": "SP:SPX", "^IXIC": "NASDAQ:IXIC", "^NDX": "NASDAQ:NDX",
+  "^DJI": "DJ:DJI", "^RUT": "RUSSELL:RUT", "^TNX": "TVC:US10Y"};
+const TV_FUT = {ES: "CME_MINI", NQ: "CME_MINI", RTY: "CME_MINI", YM: "CBOT_MINI", GC: "COMEX", SI: "COMEX",
+  HG: "COMEX", CL: "NYMEX", NG: "NYMEX", ZB: "CBOT", ZN: "CBOT"};
+function tvSymbol(s) {
+  if (TV_IDX[s]) return TV_IDX[s];
+  if (s.endsWith("=F")) { const r = s.slice(0, -2); return (TV_FUT[r] ? TV_FUT[r] + ":" : "") + r + "1!"; }
+  if (s.endsWith("-USD")) return "COINBASE:" + s.slice(0, -4) + "USD";
+  return s.replace("-", ".");
+}
+const tvLink = (s, text) => `<a class="tk" href="https://www.tradingview.com/chart/?symbol=${encodeURIComponent(tvSymbol(s))}&interval=D" target="_blank" rel="noopener">${text || s}</a>`;
+
 function render() {
   if (!D) return;
   $("mkt").innerHTML = (D.market || []).map(m =>
-    `<div class="tile"><div class="mut">${m.name}</div><div><span class="val">${m.value}</span>`
+    `<div class="tile"><div class="mut">${m.name === "VIX" ? tvLink("^VIX", "VIX") : m.name}</div><div><span class="val">${m.value}</span>`
     + `<span class="pill ${m.level}">${m.label}</span></div><span class="det">${m.detail}</span></div>`).join("");
   const cnt = {};
   D.rows.forEach(r => { if (r.asof) cnt[r.asof] = (cnt[r.asof] || 0) + 1; });
@@ -75,15 +90,18 @@ function render() {
       const s = r.signals[c] || {level: "na", label: "–", detail: ""};
       return `<td><span class="pill ${s.level}">${s.label}</span><span class="det">${s.detail}</span></td>`;
     }).join("");
-    return `<tr class="${hit ? "hit" : ""}"><td><b>${r.symbol}</b> <span class="mut">${r.name || ""}</span></td>`
+    return `<tr class="${hit ? "hit" : ""}"><td><b>${tvLink(r.symbol)}</b> <span class="mut">${r.name || ""}</span></td>`
       + `<td class="num">${r.price ?? "–"}<span class="det ${r.asof < ref ? "warn" : ""}">${r.asof ? r.asof + (r.asof < ref ? " (old)" : "") : ""}</span></td>`
       + `<td class="num ${r.chg >= 0 ? "good" : "bad"}">${r.chg == null ? "" : r.chg.toFixed(2) + "%"}</td>${cells}</tr>`;
   }).join("");
 }
 
 async function load() {
-  D = await (await fetch("/api/data")).json();
-  $("upd").textContent = D.updated ? "Updated " + new Date(D.updated).toLocaleString() : "Loading first data…";
+  const d = $("asof").value;
+  D = await (await fetch("/api/data" + (d ? "?asof=" + d : ""))).json();
+  $("upd").textContent = !D.updated ? "Loading first data…"
+    : d ? "History as of " + d + " (latest bar on or before that date)"
+    : "Updated " + new Date(D.updated).toLocaleString();
   if (!D.updated) setTimeout(load, 5000);
   render();
 }
@@ -104,6 +122,8 @@ $("add").onclick = async () => {
   setTimeout(load, 15000);
 };
 $("newsym").onkeydown = e => { if (e.key === "Enter") $("add").click(); };
+$("asof").onchange = load;
+$("live").onclick = () => { $("asof").value = ""; load(); };
 $("only").onchange = render;
 $("ref").onclick = async () => { await fetch("/api/refresh", {method: "POST"}); setTimeout(load, 15000); };
 load();

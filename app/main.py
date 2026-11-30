@@ -1,14 +1,16 @@
 import json
 import os
+import re
 import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import requests
 import yfinance as yf
 from typing import List, Literal, Optional
 
@@ -23,9 +25,11 @@ CONFIG, CACHE = DATA / "watchlist.json", DATA / "cache.json"
 if not CONFIG.exists():
     shutil.copy(BASE / "watchlist.default.json", CONFIG)
 REFRESH_MIN = int(os.getenv("REFRESH_MINUTES", "30"))
+HISTORY = os.getenv("HISTORY_PERIOD", "max")
 DEFAULTS = {"pivot_window": 5, "lookback": 252, "cluster_pct": 1.5,
             "min_touches": 2, "breach_buffer_pct": 1.0, "breach_recent_days": 20,
-            "structure": "swing", "vix_bands": [15, 20, 30]}
+            "structure": "swing", "vix_bands": [15, 20, 30],
+            "pc_equity_bands": [0.55, 0.75, 0.90], "pc_total_bands": [0.80, 1.00, 1.10]}
 
 
 # ---- Signals --------------------------------------------------------------
@@ -139,8 +143,8 @@ SIGNALS = {"200d SMA": sma200, "Support": support,
 # ---- Data + refresh ---------------------------------------------------------
 # Market-wide tiles (shown above the table). Each takes settings and returns
 # {"name", "value", "label", "level", "detail"}. Register new ones in MARKET.
-def vix(s):
-    _, df = fetch("^VIX")
+def vix(s, frames, asof=None):
+    df = frames.get("^VIX")
     if df is None or len(df) < 2:
         return {"name": "VIX", "value": "n/a", "label": "No data", "level": "na", "detail": ""}
     c = df["Close"]
@@ -152,17 +156,100 @@ def vix(s):
             "detail": f"{chg:+.1f}% on the day, {df.index[-1].date()}"}
 
 
-MARKET = [vix]
+PC_FILE = DATA / "putcall.json"
+PC = {}  # "YYYY-MM-DD" -> {"EQUITY": ratio, "TOTAL": ratio}; {} means Cboe had no data that day
+try:
+    PC.update(json.loads(PC_FILE.read_text()))
+except Exception:
+    pass
+
+
+def cboe_urls(d):
+    return (f"https://cdn.cboe.com/data/us/options/market_statistics/daily/{d}_daily_options",
+            f"https://www.cboe.com/us/options/market_statistics/daily/?dt={d}")
+
+
+def cboe_day(d):
+    """Cboe put/call ratios for one date; {} if Cboe has none, None if it could not be reached."""
+    reached = False
+    for url in cboe_urls(d):
+        try:
+            r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+            if r.status_code != 200:
+                continue
+            reached = True
+            text = re.sub(r"<[^>]+>", " ", r.text)
+            out = {}
+            for key in ("EQUITY", "TOTAL"):
+                m = re.search(key + r" PUT/CALL RATIO[^0-9]{0,80}([0-9]+\.[0-9]+)", text)
+                if m and float(m.group(1)) > 0:
+                    out[key] = float(m.group(1))
+            if out:
+                return out
+        except Exception as e:
+            print(f"cboe {d} failed: {e}", flush=True)
+    return {} if reached else None
+
+
+def pc_fill(upto, n=8):
+    """Weekdays up to a date (oldest first), with their put/call ratios loaded into PC."""
+    d, days = datetime.strptime(upto, "%Y-%m-%d").date(), []
+    while len(days) < n:
+        if d.weekday() < 5:
+            days.append(d.isoformat())
+        d -= timedelta(days=1)
+    days.reverse()
+    cutoff = (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
+    need = [x for x in days if x not in PC or x >= cutoff]  # recent days can still change
+    if need:
+        with ThreadPoolExecutor(4) as ex:
+            for x, v in zip(need, ex.map(cboe_day, need)):
+                if v is not None:
+                    PC[x] = v
+        try:
+            PC_FILE.write_text(json.dumps(PC))
+        except Exception:
+            pass
+    return days
+
+
+def pc_tile(name, key, avg, bands, asof):
+    days = pc_fill(asof or datetime.now(timezone.utc).date().isoformat())
+    got = [(d, PC[d][key]) for d in days if PC.get(d, {}).get(key)]
+    if not got:
+        return {"name": name, "value": "n/a", "label": "No data", "level": "na",
+                "detail": "could not read Cboe data"}
+    vals = [v for _, v in got][-5:]
+    mean = sum(vals) / len(vals)
+    shown = mean if avg else vals[-1]
+    lo, mid, hi = bands
+    label, level = (("Complacent", "warn") if shown < lo else ("Normal", "na") if shown < mid
+                    else ("Elevated", "warn") if shown < hi else ("Fear", "bad"))
+    detail = (f"{len(vals)}-day avg to {got[-1][0]}, latest {vals[-1]:.2f}" if avg
+              else f"{got[-1][0]}, 5-day avg {mean:.2f}")
+    return {"name": name, "value": f"{shown:.2f}", "label": label, "level": level, "detail": detail}
+
+
+def pc_equity5(s, frames, asof=None):
+    return pc_tile("P/C equity 5d avg", "EQUITY", True, s["pc_equity_bands"], asof)
+
+
+def pc_total(s, frames, asof=None):
+    return pc_tile("P/C total", "TOTAL", False, s["pc_total_bands"], asof)
+
+
+MARKET = [vix, pc_equity5, pc_total]
 state = {"updated": None, "columns": list(SIGNALS), "market": [], "rows": []}
 lock = threading.Lock()
+FRAMES = {}  # last fetched price history per symbol, used for the as-of view
 
 
 def fetch(sym):
     try:
         t = yf.Ticker(sym)
-        df = t.history(period="2y", interval="1d", auto_adjust=True).dropna(subset=["Close"])
+        df = t.history(period=HISTORY, interval="1d", auto_adjust=False).dropna(subset=["Close"])
         try:  # the long request can lag by a bar; a short one often has the newest
-            r = t.history(period="5d", interval="1d", auto_adjust=True).dropna(subset=["Close"])
+            r = t.history(period="5d", interval="1d", auto_adjust=False).dropna(subset=["Close"])
             if len(df) and len(r):
                 df = pd.concat([df, r[r.index > df.index[-1]]])
         except Exception:
@@ -188,15 +275,12 @@ def build_row(sym, name, df, settings):
     return row
 
 
-def refresh():
-    cfg = json.loads(CONFIG.read_text())
-    settings = {**DEFAULTS, **cfg.get("settings", {})}
-    items = [t if isinstance(t, dict) else {"symbol": t} for t in cfg["tickers"]]
-    with ThreadPoolExecutor(8) as ex:
-        data = dict(ex.map(fetch, [i["symbol"] for i in items]))
+def make_state(frames, items, settings, asof=None):
+    if asof:  # historical view: pretend the data ends on that date
+        frames = {k: v.loc[:asof] for k, v in frames.items()}
     rows = []
     for i in items:
-        df, name = data.get(i["symbol"]), i.get("name", "")
+        df, name = frames.get(i["symbol"]), i.get("name", "")
         if df is None or len(df) < 30:
             rows.append({"symbol": i["symbol"], "name": name, "price": None, "chg": None, "signals": {}})
         else:
@@ -205,13 +289,30 @@ def refresh():
     market = []
     for fn in MARKET:
         try:
-            market.append(fn(settings))
+            market.append(fn(settings, frames, asof))
         except Exception as e:
             market.append({"name": fn.__name__.upper(), "value": "n/a", "label": "Error",
                            "level": "na", "detail": str(e)})
+    return {"columns": list(SIGNALS), "market": market, "rows": rows}
+
+
+def load_config():
+    cfg = json.loads(CONFIG.read_text())
+    settings = {**DEFAULTS, **cfg.get("settings", {})}
+    items = [t if isinstance(t, dict) else {"symbol": t} for t in cfg["tickers"]]
+    return settings, items
+
+
+def refresh():
+    settings, items = load_config()
+    symbols = list(dict.fromkeys([i["symbol"] for i in items] + ["^VIX"]))
+    with ThreadPoolExecutor(8) as ex:
+        data = {k: v for k, v in ex.map(fetch, symbols) if v is not None}
+    new = make_state(data, items, settings)  # network lookups happen here, outside the lock
     with lock:
-        state.update(updated=datetime.now(timezone.utc).isoformat(), rows=rows,
-                     columns=list(SIGNALS), market=market)
+        FRAMES.clear()
+        FRAMES.update(data)
+        state.update(updated=datetime.now(timezone.utc).isoformat(), **new)
         CACHE.write_text(json.dumps(state))
 
 
@@ -237,9 +338,20 @@ def start():
 
 
 @app.get("/api/data")
-def get_data():
+def get_data(asof: Optional[str] = None):
+    if not asof:
+        with lock:
+            return state
+    try:
+        datetime.strptime(asof, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(400, "asof must look like 2020-03-23")
+    settings, items = load_config()
     with lock:
-        return state
+        frames, updated = dict(FRAMES), state["updated"]
+    if not frames:  # still loading after a restart
+        return {"updated": None, "columns": list(SIGNALS), "market": [], "rows": []}
+    return {"updated": updated, "asof": asof, **make_state(frames, items, settings, asof)}
 
 
 @app.post("/api/refresh")
@@ -252,11 +364,31 @@ def force_refresh():
 def debug(symbol: str):
     """Raw last bars for both requests, to see exactly what Yahoo returned."""
     t, out = yf.Ticker(symbol), {"yfinance": yf.__version__}
-    for p in ("2y", "5d"):
+    for p in (HISTORY, "5d"):
         try:
-            out[p] = t.history(period=p, interval="1d", auto_adjust=True).tail(4).reset_index().astype(str).to_dict("records")
+            out[p] = t.history(period=p, interval="1d", auto_adjust=False).tail(4).reset_index().astype(str).to_dict("records")
         except Exception as e:
             out[p] = str(e)
+    return out
+
+
+@app.get("/api/debug/pc/{d}")
+def debug_pc(d: str):
+    """What Cboe returned for one date, to check the put/call parsing."""
+    try:
+        datetime.strptime(d, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(400, "date must look like 2026-11-20")
+    out = {}
+    for url in cboe_urls(d):
+        try:
+            r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+            i = r.text.find("PUT/CALL RATIO")
+            out[url] = {"status": r.status_code, "bytes": len(r.text),
+                        "around_ratio": r.text[max(0, i - 80):i + 200] if i >= 0 else None}
+        except Exception as e:
+            out[url] = str(e)
+    out["parsed"] = cboe_day(d)
     return out
 
 
@@ -279,6 +411,8 @@ class SettingsIn(BaseModel):
     breach_recent_days: int = Field(20, ge=1, le=250)
     structure: Literal["swing", "bar"] = "swing"
     vix_bands: List[float] = Field([15, 20, 30], min_length=3, max_length=3)
+    pc_equity_bands: List[float] = Field([0.55, 0.75, 0.90], min_length=3, max_length=3)
+    pc_total_bands: List[float] = Field([0.80, 1.00, 1.10], min_length=3, max_length=3)
 
 
 class ConfigIn(BaseModel):
@@ -295,8 +429,10 @@ def get_config():
 
 @app.put("/api/config")
 def put_config(cfg: ConfigIn):
-    if cfg.settings.vix_bands != sorted(cfg.settings.vix_bands):
-        raise HTTPException(422, "VIX bands must be in ascending order")
+    for k in ("vix_bands", "pc_equity_bands", "pc_total_bands"):
+        b = getattr(cfg.settings, k)
+        if b != sorted(b):
+            raise HTTPException(422, f"{k} must be in ascending order")
     out, seen = {"settings": cfg.settings.model_dump(), "tickers": []}, set()
     for t in cfg.tickers:
         sym = t.symbol.upper()

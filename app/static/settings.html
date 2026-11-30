@@ -63,13 +63,15 @@ const P = [
   ["breach_buffer_pct", "Breach buffer (%)", "A daily close this far below support counts as a breach"],
   ["breach_recent_days", "Breach window (days)", "How many days a breach stays flagged"],
   ["vix_bands", "VIX bands", "Complacent below the first, Normal below the second, Elevated below the third, Fear above"],
+  ["pc_equity_bands", "Put/call 5d bands (equity)", "Same four bands for the 5-day average equity put/call ratio"],
+  ["pc_total_bands", "Put/call bands (total)", "Same four bands for the Cboe total put/call ratio"],
 ];
 let cfg, defaults, T = [];
 
 function field(k) {
   const v = cfg.settings[k];
   if (k === "structure") return `<select id="p_structure">${["swing", "bar"].map(o => `<option ${v === o ? "selected" : ""}>${o}</option>`).join("")}</select>`;
-  if (k === "vix_bands") return v.map(x => `<input type="number" step="any" class="vb" value="${esc(x)}">`).join("");
+  if (Array.isArray(v)) return v.map(x => `<input type="number" step="any" class="vb" data-k="${k}" value="${esc(x)}">`).join("");
   return `<input type="number" step="any" id="p_${k}" value="${esc(v)}">`;
 }
 function renderParams() {
@@ -99,7 +101,7 @@ $("reset").onclick = () => { cfg.settings = {...defaults}; renderParams(); };
 $("save").onclick = async () => {
   const settings = {};
   for (const [k] of P) {
-    settings[k] = k === "vix_bands" ? [...document.querySelectorAll(".vb")].map(x => parseFloat(x.value))
+    settings[k] = Array.isArray(cfg.settings[k]) ? [...document.querySelectorAll('.vb[data-k="' + k + '"]')].map(x => parseFloat(x.value))
       : k === "structure" ? $("p_structure").value : parseFloat($("p_" + k).value);
   }
   const tickers = T.map(t => {
