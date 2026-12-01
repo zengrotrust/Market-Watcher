@@ -187,6 +187,17 @@ def cboe_urls(d):
             f"https://www.cboe.com/us/options/market_statistics/daily/?dt={d}")
 
 
+def http_get(url, tries=3):
+    """GET with a couple of retries, since a container's DNS lookups can fail transiently."""
+    for k in range(tries):
+        try:
+            return requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+        except requests.exceptions.ConnectionError:
+            if k == tries - 1:
+                raise
+            time.sleep(1 + k)
+
+
 SECTIONS = {"EQUITY": "EQUITY OPTIONS", "ETP": "EXCHANGE TRADED PRODUCTS(?! PUT)", "ALL": "SUM OF ALL PRODUCTS"}
 
 
@@ -196,8 +207,9 @@ def cboe_day(d):
     reached = False
     for url in cboe_urls(d):
         try:
-            r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+            r = http_get(url)
             if r.status_code != 200:
+                print(f"cboe {d}: HTTP {r.status_code} from {url.split('/')[2]}", flush=True)
                 continue
             reached = True
             text = re.sub(r"<[^>]+>", " ", r.text)
@@ -213,6 +225,7 @@ def cboe_day(d):
                     vol[key] = [int(m.group(1).replace(",", "")), int(m.group(2).replace(",", ""))]  # call, put
             if out:
                 out["V"] = vol
+                print(f"cboe {d} ok via {url.split('/')[2]}", flush=True)
                 return out
         except Exception as e:
             print(f"cboe {d} failed: {e}", flush=True)
@@ -230,7 +243,7 @@ def pc_fill(upto, n=8):
     cutoff = (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
     need = [x for x in days if x not in PC or x >= cutoff or (PC[x] and "V" not in PC[x])]  # recent days can still change
     if need:
-        with ThreadPoolExecutor(4) as ex:
+        with ThreadPoolExecutor(2) as ex:
             for x, v in zip(need, ex.map(cboe_day, need)):
                 if v is not None:
                     PC[x] = v

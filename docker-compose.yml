@@ -3,13 +3,16 @@ services:
     build: .
     container_name: market-breach-dashboard
     ports:
-      - "8000:8000"
+      - "9000:8000"
     volumes:
       - breach-data:/data
     environment:
       - REFRESH_MINUTES=30
       - PC_BASIS=eq_etp_w
     restart: unless-stopped
+    dns:
+      - 1.1.1.1
+      - 1.0.0.1
 
 volumes:
   breach-data:
