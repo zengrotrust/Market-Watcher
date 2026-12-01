@@ -57,13 +57,14 @@ const esc = s => String(s ?? "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").
 const P = [
   ["structure", "Structure mode", "swing compares the last two swing highs or lows; bar compares the latest bar with the prior bar"],
   ["pivot_window", "Pivot window (bars)", "Bars on each side that must be lower or higher to confirm a swing"],
+  ["swing_atr_mult", "Swing reversal (x ATR)", "A swing newer than the pivot window is accepted once price has moved this many ATRs away from it"],
   ["lookback", "Lookback (bars)", "How much history is searched for swings and support"],
   ["cluster_pct", "Cluster tolerance (%)", "Swing lows within this % of each other merge into one support level"],
   ["min_touches", "Minimum touches", "Swing lows needed for a level to count as support"],
   ["breach_buffer_pct", "Breach buffer (%)", "A daily close this far below support counts as a breach"],
   ["breach_recent_days", "Breach window (days)", "How many days a breach stays flagged"],
   ["vix_bands", "VIX bands", "Complacent below the first, Normal below the second, Elevated below the third, Fear above"],
-  ["pc_equity_bands", "Put/call 5d bands (equity)", "Same four bands for the 5-day average equity put/call ratio"],
+  ["pc_equity_bands", "Put/call 5d bands (CNN-style)", "Same four bands for the CNN-style 5-day average put/call ratio"],
   ["pc_total_bands", "Put/call bands (total)", "Same four bands for the Cboe total put/call ratio"],
 ];
 let cfg, defaults, T = [];

@@ -26,10 +26,11 @@ if not CONFIG.exists():
     shutil.copy(BASE / "watchlist.default.json", CONFIG)
 REFRESH_MIN = int(os.getenv("REFRESH_MINUTES", "30"))
 HISTORY = os.getenv("HISTORY_PERIOD", "max")
+PC_BASIS = os.getenv("PC_BASIS", "eq_etp_w")  # equity, total, total_w, eq_etp_w, eq_etp_avg
 DEFAULTS = {"pivot_window": 5, "lookback": 252, "cluster_pct": 1.5,
             "min_touches": 2, "breach_buffer_pct": 1.0, "breach_recent_days": 20,
-            "structure": "swing", "vix_bands": [15, 20, 30],
-            "pc_equity_bands": [0.55, 0.75, 0.90], "pc_total_bands": [0.80, 1.00, 1.10]}
+            "swing_atr_mult": 1.5, "structure": "swing", "vix_bands": [15, 20, 30],
+            "pc_equity_bands": [0.65, 0.78, 0.86], "pc_total_bands": [0.80, 1.00, 1.10]}
 
 
 # ---- Signals --------------------------------------------------------------
@@ -71,7 +72,7 @@ def support(df, s):
     if n < 4 * w:
         return {"level": "na", "label": "No data", "detail": "not enough history"}
     # Swing lows, then cluster nearby ones into levels; touches = swing lows in the cluster
-    pivots = sorted(lows[i] for i in range(w, n - w) if lows[i] == lows[i - w:i + w + 1].min())
+    pivots = sorted(p for _, p in _swings(df, s, False))
     clusters = []
     for p in pivots:
         if clusters and p <= clusters[-1][0] * (1 + s["cluster_pct"] / 100):
@@ -104,12 +105,29 @@ def support(df, s):
     return {"level": "na", "label": "No level", "detail": "no confirmed support"}
 
 
-def _swings(v, w, hi):
-    fn = np.max if hi else np.min
+def _swings(df, s, hi):
+    """Swing highs (hi=True) or lows as (bar index, price) within the lookback.
+    A swing normally needs pivot_window bars on both sides. One too close to the latest bar for
+    that is accepted once price has moved away from it by swing_atr_mult x ATR."""
+    w, mult = s["pivot_window"], s["swing_atr_mult"]
+    d = df.iloc[-s["lookback"]:]
+    h, l, c = d["High"].values, d["Low"].values, d["Close"].values
+    pc = np.r_[c[0], c[:-1]]
+    tr = np.maximum(h - l, np.maximum(abs(h - pc), abs(l - pc)))
+    atr = pd.Series(tr).rolling(14, min_periods=1).mean().values
+    v, x, y = (h, -h, -l) if hi else (l, l, h)  # look for lows of x; y is the opposite side
     pts = []
-    for i in range(w, len(v) - w):
-        if v[i] == fn(v[i - w:i + w + 1]) and not (pts and i - pts[-1][0] <= w):
-            pts.append((i, v[i]))  # equal highs or lows inside one window count once
+    for i in range(w, len(x) - 1):
+        right = x[i + 1:i + w + 1]
+        if x[i] > x[i - w:i].min() or x[i] > right.min():
+            continue
+        if len(right) < w and y[i + 1:].max() - x[i] < mult * atr[i]:
+            continue  # too close to the latest bar to confirm by bars, and no big enough reversal yet
+        if pts and i - pts[-1][0] <= w:  # equal or nearby extremes count once, keeping the more extreme
+            if x[i] < x[pts[-1][0]]:
+                pts[-1] = (i, v[i])
+            continue
+        pts.append((i, v[i]))
     return pts
 
 
@@ -117,7 +135,7 @@ def _structure(df, s, hi):
     v = df["High" if hi else "Low"].values
     if s.get("structure") == "swing":
         v = v[-s["lookback"]:]
-        pts = _swings(v, s["pivot_window"], hi)
+        pts = _swings(df, s, hi)
         if len(pts) < 2:
             return {"level": "na", "label": "No data", "detail": "not enough swings"}
         (_, a), (i, b) = pts[-2], pts[-1]
@@ -169,8 +187,12 @@ def cboe_urls(d):
             f"https://www.cboe.com/us/options/market_statistics/daily/?dt={d}")
 
 
+SECTIONS = {"EQUITY": "EQUITY OPTIONS", "ETP": "EXCHANGE TRADED PRODUCTS(?! PUT)", "ALL": "SUM OF ALL PRODUCTS"}
+
+
 def cboe_day(d):
-    """Cboe put/call ratios for one date; {} if Cboe has none, None if it could not be reached."""
+    """Cboe put/call data for one date: ratios plus call/put volumes per product.
+    {} if Cboe has none, None if it could not be reached."""
     reached = False
     for url in cboe_urls(d):
         try:
@@ -184,7 +206,13 @@ def cboe_day(d):
                 m = re.search(key + r" PUT/CALL RATIO[^0-9]{0,80}([0-9]+\.[0-9]+)", text)
                 if m and float(m.group(1)) > 0:
                     out[key] = float(m.group(1))
+            vol = {}
+            for key, head in SECTIONS.items():
+                m = re.search(head + r".{0,160}?VOLUME[^0-9]{0,40}([0-9,]+)[^0-9]{1,40}([0-9,]+)", text, re.S)
+                if m:
+                    vol[key] = [int(m.group(1).replace(",", "")), int(m.group(2).replace(",", ""))]  # call, put
             if out:
+                out["V"] = vol
                 return out
         except Exception as e:
             print(f"cboe {d} failed: {e}", flush=True)
@@ -200,7 +228,7 @@ def pc_fill(upto, n=8):
         d -= timedelta(days=1)
     days.reverse()
     cutoff = (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
-    need = [x for x in days if x not in PC or x >= cutoff]  # recent days can still change
+    need = [x for x in days if x not in PC or x >= cutoff or (PC[x] and "V" not in PC[x])]  # recent days can still change
     if need:
         with ThreadPoolExecutor(4) as ex:
             for x, v in zip(need, ex.map(cboe_day, need)):
@@ -230,15 +258,46 @@ def pc_tile(name, key, avg, bands, asof):
     return {"name": name, "value": f"{shown:.2f}", "label": label, "level": level, "detail": detail}
 
 
-def pc_equity5(s, frames, asof=None):
-    return pc_tile("P/C equity 5d avg", "EQUITY", True, s["pc_equity_bands"], asof)
+def pc_candidates(days):
+    """Variants of the 5-day put/call ratio over the last 5 days that have Cboe data."""
+    rows = [(d, PC[d]) for d in days if PC.get(d, {}).get("EQUITY")][-5:]
+    if not rows:
+        return {}
+    mean = lambda xs: sum(xs) / len(xs)
+    out = {"asof": rows[-1][0], "equity": mean([r["EQUITY"] for _, r in rows])}
+    tot = [r["TOTAL"] for _, r in rows if "TOTAL" in r]
+    if tot:
+        out["total"] = mean(tot)
+    vs = [r.get("V", {}) for _, r in rows]
+    if all("ALL" in v for v in vs):
+        out["total_w"] = sum(v["ALL"][1] for v in vs) / sum(v["ALL"][0] for v in vs)
+    if all("EQUITY" in v and "ETP" in v for v in vs):
+        c = [v["EQUITY"][0] + v["ETP"][0] for v in vs]
+        p = [v["EQUITY"][1] + v["ETP"][1] for v in vs]
+        out["eq_etp_w"] = sum(p) / sum(c)
+        out["eq_etp_avg"] = mean([a / b for a, b in zip(p, c)])
+    return out
+
+
+def pc_cnn(s, frames, asof=None):
+    cand = pc_candidates(pc_fill(asof or datetime.now(timezone.utc).date().isoformat()))
+    basis = PC_BASIS if PC_BASIS in cand else "equity"  # falls back if volumes could not be read
+    name = "P/C 5d avg (CNN-style)"
+    if basis not in cand:
+        return {"name": name, "value": "n/a", "label": "No data", "level": "na",
+                "detail": "could not read Cboe data"}
+    v, (lo, mid, hi) = cand[basis], s["pc_equity_bands"]
+    label, level = (("Complacent", "warn") if v < lo else ("Normal", "na") if v < mid
+                    else ("Elevated", "warn") if v < hi else ("Fear", "bad"))
+    return {"name": name, "value": f"{v:.2f}", "label": label, "level": level,
+            "detail": f"{basis.replace('_', ' ')}, 5 days to {cand['asof']}"}
 
 
 def pc_total(s, frames, asof=None):
     return pc_tile("P/C total", "TOTAL", False, s["pc_total_bands"], asof)
 
 
-MARKET = [vix, pc_equity5, pc_total]
+MARKET = [vix, pc_cnn, pc_total]
 state = {"updated": None, "columns": list(SIGNALS), "market": [], "rows": []}
 lock = threading.Lock()
 FRAMES = {}  # last fetched price history per symbol, used for the as-of view
@@ -372,6 +431,36 @@ def debug(symbol: str):
     return out
 
 
+CNN_READINGS = {"2025-12-15": 0.60, "2026-04-02": 0.95, "2026-04-08": 0.95, "2026-06-03": 0.58,
+                "2026-06-29": 0.85, "2026-11-18": 0.88, "2026-11-19": 0.90, "2026-11-20": 0.94,
+                "2026-11-23": 0.91, "2026-11-24": 0.90, "2026-11-25": 0.92, "2026-11-27": 0.86}
+CANDS = ("equity", "total", "total_w", "eq_etp_w", "eq_etp_avg")
+
+
+@app.get("/api/debug/pc/fit")
+def debug_pc_fit():
+    """Score each put/call variant against CNN's published 5-day values. Slow the first time."""
+    rows, errs = [], {k: [] for k in CANDS}
+    for d, cnn in sorted(CNN_READINGS.items()):
+        cand = pc_candidates(pc_fill(d, n=9))
+        row = {"date": d, "cnn": cnn}
+        for k in CANDS:
+            if k in cand:
+                row[k] = round(cand[k], 3)
+                errs[k].append(abs(cand[k] - cnn))
+        rows.append(row)
+    summary = {k: {"mean_abs_error": round(sum(v) / len(v), 3), "dates": len(v)} for k, v in errs.items() if v}
+    sample = None
+    try:
+        r = requests.get(cboe_urls("2026-11-20")[1], headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+        t = re.sub(r"<[^>]+>", " ", r.text)
+        i = t.find("EQUITY OPTIONS")
+        sample = re.sub(r"\s+", " ", t[i:i + 1500]) if i >= 0 else None
+    except Exception as e:
+        sample = str(e)
+    return {"summary": summary, "rows": rows, "sample_text": sample}
+
+
 @app.get("/api/debug/pc/{d}")
 def debug_pc(d: str):
     """What Cboe returned for one date, to check the put/call parsing."""
@@ -404,6 +493,7 @@ class TickerIn(BaseModel):
 
 class SettingsIn(BaseModel):
     pivot_window: int = Field(5, ge=1, le=30)
+    swing_atr_mult: float = Field(1.5, ge=0.5, le=10)
     lookback: int = Field(252, ge=60, le=1000)
     cluster_pct: float = Field(1.5, gt=0, le=10)
     min_touches: int = Field(2, ge=1, le=10)
@@ -411,7 +501,7 @@ class SettingsIn(BaseModel):
     breach_recent_days: int = Field(20, ge=1, le=250)
     structure: Literal["swing", "bar"] = "swing"
     vix_bands: List[float] = Field([15, 20, 30], min_length=3, max_length=3)
-    pc_equity_bands: List[float] = Field([0.55, 0.75, 0.90], min_length=3, max_length=3)
+    pc_equity_bands: List[float] = Field([0.65, 0.78, 0.86], min_length=3, max_length=3)
     pc_total_bands: List[float] = Field([0.80, 1.00, 1.10], min_length=3, max_length=3)
 
 
